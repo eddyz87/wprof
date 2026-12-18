@@ -5,6 +5,12 @@
 //! entry points (collected into `libwrust_c.a`). Add new modules here as the
 //! need for more Rust-backed interfaces comes up.
 
+macro_rules! wprintf {
+    ($($args:tt)*) => {
+        $crate::log::dprintf(-1, format_args!($($args)*))
+    };
+}
+
 macro_rules! vprintf {
     ($($args:tt)*) => {
         $crate::log::vprintf(format_args!($($args)*))
@@ -18,6 +24,7 @@ macro_rules! dprintf {
 }
 
 mod dwarf;
+mod jobs_pool;
 mod log;
 mod pq;
 mod sort;

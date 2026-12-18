@@ -1,16 +1,16 @@
+mod relocations;
+
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString};
-use std::fs::File;
+use std::fs::{self, File};
 use std::io;
 use std::mem::MaybeUninit;
 use std::num::NonZeroUsize;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::ptr;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::thread;
 
 use gimli::{
     AttributeValue, DebuggingInformationEntry, Dwarf, EndianSlice, Reader, ReaderOffset, RunTimeEndian, SectionId, Unit,
@@ -18,8 +18,13 @@ use gimli::{
 use libc::c_char;
 use lru::LruCache;
 use memmap2::Mmap;
-use object::{Object, ObjectSection};
+use object::{Object, ObjectKind, ObjectSection, SectionFlags};
 use path_clean::PathClean;
+use relocations::SortedRelocationMap;
+
+use crate::jobs_pool::JobsPool;
+
+const DWARF_WORKERS: usize = 32;
 
 // Iterates over DW_TAG_subprogram and DW_TAG_inlined_subroutine instances in the `unit`.
 // Skips decoding DIE attributes for other tags, which turns out to be about twice as fast
@@ -320,7 +325,7 @@ impl DwarfInfo {
         Ok(())
     }
 
-    // Merge partial indexes for the same ELF.
+    // Keep all entries when the same function name occurs in both indexes.
     fn merge(&mut self, other: Self) {
         // Need to re-intern `other`s file name strings.
         let mut file_ptrs = HashMap::with_capacity(other.file_names.len());
@@ -338,6 +343,15 @@ impl DwarfInfo {
             }
             self.func_infos.entry(name).or_default().append(&mut infos);
         }
+    }
+}
+
+impl gimli::Relocate for &SortedRelocationMap {
+    fn relocate_address(&self, pos: usize, value: u64) -> gimli::Result<u64> {
+        Ok(self.relocate(pos as u64, value))
+    }
+    fn relocate_offset(&self, pos: usize, value: usize) -> gimli::Result<usize> {
+        usize::from_u64(self.relocate(pos as u64, value as u64))
     }
 }
 
@@ -369,9 +383,39 @@ fn collect_unit_offsets<R: Reader>(dwarf: &Dwarf<R>) -> gimli::Result<Vec<gimli:
     Ok(unit_offsets)
 }
 
-fn load_dwarf(path: &Path, func_names: &HashSet<&str>) -> Option<DwarfInfo> {
-    const MAX_DWARF_WORKERS: usize = 32;
+fn collect_section_bases(
+    elf: &object::File<'_>,
+    section_base: impl Fn(&str) -> Option<u64>,
+) -> Vec<Option<u64>> {
+    if elf.kind() != ObjectKind::Relocatable {
+        return Vec::new();
+    }
+    let capacity = match elf {
+        object::File::Elf32(file) => file.elf_section_table().len(),
+        object::File::Elf64(file) => file.elf_section_table().len(),
+        _ => 1,
+    };
+    let mut bases = Vec::with_capacity(capacity);
+    // The ELF section iterator skips the null section at index zero.
+    bases.push(None);
+    for section in elf.sections() {
+        assert_eq!(section.index().0, bases.len());
+        // DWARF references to unallocated sections are section-relative offsets.
+        let base = match section.flags() {
+            SectionFlags::Elf { sh_flags } if sh_flags & u64::from(object::elf::SHF_ALLOC) == 0 => Some(0),
+            _ => section.name().ok().and_then(&section_base),
+        };
+        bases.push(base);
+    }
+    bases
+}
 
+fn load_dwarf(
+    pool: &JobsPool,
+    path: &Path,
+    func_names: &HashSet<&str>,
+    section_base: impl Fn(&str) -> Option<u64>,
+) -> Option<Vec<DwarfInfo>> {
     let file = File::open(path)
         .inspect_err(|err| dprintf!(2, "dwarf: failed to open {}: {err}", path.display()))
         .ok()?;
@@ -386,64 +430,267 @@ fn load_dwarf(path: &Path, func_names: &HashSet<&str>) -> Option<DwarfInfo> {
     } else {
         RunTimeEndian::Big
     };
-    let sections = gimli::DwarfSections::load(|id| read_section(id, &elf, path)).ok()?;
-    let dwarf = sections.borrow(|section| EndianSlice::new(section.as_ref(), endian));
+    let section_bases = collect_section_bases(&elf, section_base);
+    let sections = gimli::DwarfSections::load(|id| {
+        let relocs = elf.section_by_name(id.name())
+            .map(|section| SortedRelocationMap::new(path, &elf, &section, &section_bases)).unwrap_or_default();
+        Ok::<_, ()>((read_section(id, &elf, path)?, relocs))
+    }).ok()?;
+    let dwarf = sections.borrow(|(data, relocs)| gimli::RelocateReader::new(EndianSlice::new(data, endian), relocs));
     let unit_offsets = collect_unit_offsets(&dwarf)
         .inspect_err(|err| vprintf!("dwarf: failed to load units from {}: {err}", path.display()))
         .ok()?;
-    let workers = unit_offsets.len().clamp(1, MAX_DWARF_WORKERS);
-    let next = AtomicUsize::new(0);
-    let merged_info = thread::scope(|scope| {
-        // Collect multiple dwarf_info instances in parallel...
-        let handles = (0..workers)
-            .map(|_| scope.spawn(|| {
-                let ctx = UnitsCache::new(&dwarf, &unit_offsets);
-                let mut worker_info = DwarfInfo::new(path);
-                loop {
-                    let index = next.fetch_add(1, Ordering::Relaxed);
-                    if index >= unit_offsets.len() {
-                        break;
-                    }
-                    worker_info.scan_unit(&ctx, unit_offsets[index], func_names)?;
-                }
-                Ok::<_, gimli::Error>(worker_info)
-            }))
-            .collect::<Vec<_>>();
-        // ...and merge them into a singe dwarf_info instance.
-        let mut handles = handles.into_iter();
-        let mut merged_info = handles.next().unwrap().join().expect("DWARF worker panicked")?;
-        for handle in handles {
-            merged_info.merge(handle.join().expect("DWARF worker panicked")?);
-        }
-        Ok::<_, gimli::Error>(merged_info)
-    })
-    .inspect_err(|err| vprintf!("dwarf: failed to index functions from {}: {err}", path.display()))
-    .ok()?;
-    dprintf!(2, "dwarf: indexed {} function names from {}", merged_info.func_infos.len(), path.display());
-    Some(merged_info)
+    let parts = pool.map_par(unit_offsets.iter(), |&offset| {
+        let ctx = UnitsCache::new(&dwarf, &unit_offsets);
+        let mut info = DwarfInfo::new(path);
+        info.scan_unit(&ctx, offset, func_names)?;
+        Ok(info)
+    });
+    parts.into_iter().collect::<gimli::Result<_>>()
+        .inspect_err(|err| vprintf!("dwarf: failed to index functions from {}: {err}", path.display()))
+        .ok()
 }
 
-fn load_vmlinux(func_names: &HashSet<&str>) -> Option<DwarfInfo> {
+fn merge_units(path: &Path, parts: impl IntoIterator<Item = DwarfInfo>) -> DwarfInfo {
+    let mut parts = parts.into_iter();
+    let mut index = DwarfInfo::new(path);
+    if let Some(first) = parts.next() {
+        index.func_infos = first.func_infos;
+        index.file_names = first.file_names;
+    }
+    for part in parts {
+        index.merge(part);
+    }
+    dprintf!(2, "dwarf: indexed {} function names from {}", index.func_infos.len(), path.display());
+    index
+}
+
+fn kernel_release() -> Option<String> {
     let mut uts = MaybeUninit::<libc::utsname>::uninit();
     if unsafe { libc::uname(uts.as_mut_ptr()) } != 0 {
         vprintf!("dwarf: uname failed: {}", io::Error::last_os_error());
         return None;
     }
     let uts = unsafe { uts.assume_init() };
-    let release = unsafe { CStr::from_ptr(uts.release.as_ptr()) }.to_string_lossy();
+    Some(unsafe { CStr::from_ptr(uts.release.as_ptr()) }.to_string_lossy().into_owned())
+}
+
+fn load_vmlinux(func_names: &HashSet<&str>) -> Option<DwarfInfo> {
+    let release = kernel_release()?;
     let paths = [
         format!("/usr/lib/modules/{release}/vmlinux-{release}"),
         format!("/lib/modules/{release}/build/vmlinux"),
         format!("/boot/vmlinux-{release}"),
     ];
 
-    for path in paths {
-        dprintf!(2, "dwarf: trying {path}");
-        if let Some(dwarf) = load_dwarf(Path::new(&path), func_names) {
-            return Some(dwarf);
+    JobsPool::with_threads(DWARF_WORKERS, |pool| {
+        for path in paths {
+            dprintf!(2, "dwarf: trying {path}");
+            let path = Path::new(&path);
+            if let Some(parts) = load_dwarf(pool, path, func_names, |_| None) {
+                return Some(merge_units(path, parts));
+            }
+        }
+        None
+    })
+}
+
+pub struct ModuleInfo {
+    name: String,
+    path: PathBuf,
+    section_addresses: Vec<(String, u64)>
+}
+
+pub struct ModulesMap {
+    loaded_modules: Vec<ModuleInfo>,
+}
+
+impl ModuleInfo {
+    fn lookup_section_address(&self, section: &str) -> Option<u64> {
+        let index = self.section_addresses.binary_search_by(|(s, _)| {
+            s.as_str().cmp(section)
+        }).ok()?;
+        Some(self.section_addresses[index].1)
+    }
+}
+
+fn normalize_module_name(name: &str) -> String {
+    name.split('.').next().unwrap().replace('-', "_")
+}
+
+fn parse_modules_dep(path: &Path) -> io::Result<HashMap<String, PathBuf>> {
+    let contents = fs::read_to_string(path)?;
+    let dir = path.parent().unwrap();
+    Ok(contents.lines().filter_map(|line| {
+        let (module, _) = line.split_once(':')?;
+        let module = Path::new(module);
+        let name = normalize_module_name(module.file_name()?.to_str()?);
+        Some((name, dir.join(module)))
+    }).collect())
+}
+
+// Reads /proc/modules, each line has the following format:
+//
+//   # module-name  size   refcount  module-users        state  text-base
+//     inet_diag    28672  2         udp_diag,tcp_diag,  Live   0xffffffffa0555000
+//
+// Where state is Loading | Live | Unloading.
+fn read_loaded_modules() -> io::Result<Vec<String>> {
+    let contents = fs::read_to_string("/proc/modules")?;
+    let mut loaded_modules: Vec<_> = contents.lines().filter_map(|line| {
+        let mut fields = line.split_ascii_whitespace();
+        let name = fields.next()?;
+        (fields.nth(3)? == "Live").then(|| normalize_module_name(name))
+    }).collect();
+    loaded_modules.sort_unstable();
+    loaded_modules.dedup();
+    Ok(loaded_modules)
+}
+
+fn read_section_addresses(module_name: &str) -> Vec<(String, u64)> {
+    let mut section_addresses = Vec::new();
+    let Ok(entries) = fs::read_dir(format!("/sys/module/{module_name}/sections")) else {
+        return section_addresses;
+    };
+    section_addresses.extend(entries.filter_map(|entry| {
+        let entry = entry.ok()?;
+        if !entry.file_type().ok()?.is_file() {
+            return None;
+        }
+        let section = entry.file_name().into_string().ok()?;
+        let contents = fs::read_to_string(entry.path()).ok()?;
+        let line = contents.strip_suffix('\n').unwrap_or(&contents);
+        let hex = line.strip_prefix("0x")?;
+        if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let address = u64::from_str_radix(hex, 16).ok()?;
+        Some((section, address))
+    }));
+    section_addresses.sort_unstable();
+    section_addresses
+}
+
+fn read_modules_map() -> Option<ModulesMap> {
+    let loaded_module_names = read_loaded_modules()
+        .inspect_err(|err| wprintf!("dwarf: failed to read /proc/modules: {err}"))
+        .ok()?;
+
+    let release = kernel_release()?;
+    let dep_paths = [
+        format!("/lib/modules/{release}/modules.dep"),
+        format!("/usr/lib/modules/{release}/modules.dep"),
+    ];
+    for dep in dep_paths {
+        let dep = PathBuf::from(dep);
+        if !dep.exists() {
+            continue;
+        }
+        let module_paths = parse_modules_dep(&dep)
+            .inspect_err(|err| wprintf!("dwarf: failed to read {}: {err}", dep.display()))
+            .ok()?;
+        let loaded_modules = loaded_module_names.iter().filter_map(|module_name| {
+            let Some(path) = module_paths.get(module_name) else {
+                wprintf!("dwarf: module {module_name} missing from {}", dep.display());
+                return None;
+            };
+            let section_addresses = read_section_addresses(module_name);
+            Some(ModuleInfo{name: module_name.into(), path: path.to_path_buf(), section_addresses})
+        }).collect();
+        return Some(ModulesMap { loaded_modules });
+    }
+    wprintf!("dwarf: could not find modules.dep for kernel {release}");
+    None
+}
+
+fn load_kernel_module(pool: &JobsPool, module_info: &ModuleInfo, func_names: &HashSet<&str>)
+ -> Option<DwarfInfo> {
+     let lookup_section_address = |section: &str| module_info.lookup_section_address(section);
+     let parts = load_dwarf(pool, &module_info.path, func_names, lookup_section_address)?;
+     Some(merge_units(&module_info.path, parts))
+ }
+
+fn load_all_kernel_modules(pool: &JobsPool, modules: &ModulesMap, func_names: &HashSet<&str>) -> Option<DwarfInfo> {
+    let infos = pool.map_par(modules.loaded_modules.iter(), |module_info| {
+        load_kernel_module(pool, module_info, func_names)
+    });
+    let mut parts = infos.into_iter().flatten().peekable();
+    parts.peek()?;
+    Some(merge_units(Path::new("*"), parts))
+}
+
+#[test]
+#[ignore = "times host vmlinux and module DWARF scans"]
+fn time_load_vmlinux() -> io::Result<()> {
+    use std::{fs, time::Instant};
+
+    let names = HashSet::from(["vfs_write"]);
+    let start = Instant::now();
+    let info = load_vmlinux(&names).expect("could not load host vmlinux");
+    let elapsed = start.elapsed();
+    assert!(info.func_infos.contains_key("vfs_write"), "missing vfs_write DWARF");
+    eprintln!("load_vmlinux({:?}) took {elapsed:.3?}", info.elf_path);
+
+    let release = fs::read_to_string("/proc/sys/kernel/osrelease")?;
+    let root = Path::new("/lib/modules").join(release.trim());
+    let start = Instant::now();
+    let mut dirs = vec![root.clone()];
+    let mut modules = Vec::new();
+    while let Some(dir) = dirs.pop() {
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if entry.file_type()?.is_dir() {
+                dirs.push(path);
+            } else if path.extension().is_some_and(|ext| ext == "ko") {
+                modules.push(path);
+            }
         }
     }
-    None
+    let elapsed = start.elapsed();
+    let count = modules.len();
+    eprintln!("walk of {} found {count} .ko files in {elapsed:.3?}", root.display());
+
+    let start = Instant::now();
+    let per_module = JobsPool::with_threads(DWARF_WORKERS, |pool| {
+        pool.map_par(modules.iter(), |path| load_dwarf(pool, path, &names, |_| Some(0)))
+    });
+    let merge_start = Instant::now();
+    let mut loaded = 0;
+    for (path, parts) in modules.iter().zip(per_module) {
+        if let Some(parts) = parts {
+            merge_units(path, parts);
+            loaded += 1;
+        }
+    }
+    let end = Instant::now();
+    let elapsed = end - start;
+    let merge = end - merge_start;
+    eprintln!("loaded {loaded}/{count} modules in {elapsed:.3?} (merge {merge:.3?})");
+    assert_eq!(loaded, count);
+
+    let snapshot = read_modules_map().expect("could not read host module map");
+    let count = snapshot.loaded_modules.len();
+    JobsPool::with_threads(DWARF_WORKERS, |pool| {
+        let start = Instant::now();
+        let info = load_all_kernel_modules(pool, &snapshot, &names);
+        let elapsed = start.elapsed();
+        eprintln!("load_all_kernel_modules({count} live modules) took {elapsed:.3?}");
+        assert!(count == 0 || info.is_some(), "could not index any live module");
+    });
+    Ok(())
+}
+
+#[no_mangle]
+pub extern "C" fn modules_map_init() -> *mut ModulesMap {
+    read_modules_map().map_or(ptr::null_mut(), |map| Box::into_raw(Box::new(map)))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn modules_map_free(map: *mut ModulesMap) {
+    if !map.is_null() {
+        drop(Box::from_raw(map));
+    }
 }
 
 #[no_mangle]

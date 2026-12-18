@@ -10,6 +10,12 @@ pub(crate) fn vprintf(args: fmt::Arguments<'_>) {
 }
 
 pub(crate) fn dprintf(level: c_int, args: fmt::Arguments<'_>) {
+    if cfg!(test) {
+        if level <= 0 {
+            eprintln!("{args}");
+        }
+        return;
+    }
     let msg = args.to_string();
     unsafe {
         log_printf(
