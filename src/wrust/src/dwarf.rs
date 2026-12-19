@@ -346,7 +346,7 @@ impl DwarfInfo {
     }
 }
 
-impl gimli::Relocate for &SortedRelocationMap {
+impl gimli::Relocate for &SortedRelocationMap<'_> {
     fn relocate_address(&self, pos: usize, value: u64) -> gimli::Result<u64> {
         Ok(self.relocate(pos as u64, value))
     }
@@ -432,8 +432,7 @@ fn load_dwarf(
     };
     let section_bases = collect_section_bases(&elf, section_base);
     let sections = gimli::DwarfSections::load(|id| {
-        let relocs = elf.section_by_name(id.name())
-            .map(|section| SortedRelocationMap::new(path, &elf, &section, &section_bases)).unwrap_or_default();
+        let relocs = SortedRelocationMap::new(path, &elf, id.name(), &section_bases);
         Ok::<_, ()>((read_section(id, &elf, path)?, relocs))
     }).ok()?;
     let dwarf = sections.borrow(|(data, relocs)| gimli::RelocateReader::new(EndianSlice::new(data, endian), relocs));
